@@ -3,22 +3,12 @@
  * Displays ONLY: REFERENCE NUMBER, NAME, FARM NAME, DISTRICT, LOCATION & WHO WAS GIVEN THE FILE
  */
 
-// Dynamic API base URL configuration:
-// Supports local running, Render full-stack, Vercel proxy rewrite, or direct Render backend URL
-let apiBaseUrl = (window.API_BASE_URL || localStorage.getItem('TRACKER_API_BASE') || '').replace(/\/+$/, '');
+// Single canonical server origin: every computer always reads & writes the exact same live server
+try { localStorage.removeItem('TRACKER_API_BASE'); } catch (e) {}
 
 function apiUrl(endpoint) {
   if (!endpoint.startsWith('/')) endpoint = '/' + endpoint;
-  return apiBaseUrl ? `${apiBaseUrl}${endpoint}` : endpoint;
-}
-
-function setApiBaseUrl(url) {
-  apiBaseUrl = (url || '').trim().replace(/\/+$/, '');
-  if (apiBaseUrl) {
-    localStorage.setItem('TRACKER_API_BASE', apiBaseUrl);
-  } else {
-    localStorage.removeItem('TRACKER_API_BASE');
-  }
+  return endpoint;
 }
 
 const state = {
@@ -43,40 +33,55 @@ async function initApp() {
 }
 
 // ----------------------------------------------------
-// AUTO-REFRESH: server syncs the Google Sheet in the background;
-// the page checks every 30s and reloads when new data arrived.
+// LIVE SINGLE-STATE AUTO-REFRESH:
+// Keeps every computer 100% identical to the single shared database
+// and live Google Sheet (checks every 6 seconds).
 // ----------------------------------------------------
+let lastSeenVersion = null;
 let lastSeenChangeAt = null;
 
 async function checkSyncStatus() {
   try {
-    const res = await fetch(apiUrl('/api/sync/status'));
+    const res = await fetch(apiUrl('/api/sync/status'), { cache: 'no-store' });
     const data = await res.json();
     if (!data.success) return;
     const s = data.sync;
 
     const badge = document.getElementById('sync-status');
     if (badge) {
+      const storageLabel = s.dbType === 'postgres' ? 'Cloud DB' : 'DB';
       if (s.lastError) {
         badge.textContent = '⚠️ Sheet sync error';
         badge.title = s.lastError;
         badge.style.color = '#fca5a5';
       } else if (s.lastSyncAt) {
         const t = new Date(s.lastSyncAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' });
-        badge.textContent = `🟢 Live Sheet · ${t}`;
-        badge.title = `Google Sheet is auto-checked every ${s.intervalSeconds || 30}s. Click Refresh to sync instantly.`;
+        badge.textContent = `🟢 ${storageLabel} · Live Sheet · ${t}`;
+        badge.title = `Single shared ${storageLabel}. Google Sheet auto-checked every ${s.intervalSeconds || 30}s.`;
         badge.style.color = '#86efac';
       } else {
-        badge.textContent = '⏳ Auto-sync starting...';
+        badge.textContent = `⏳ ${storageLabel} · Syncing...`;
       }
     }
 
-    if (lastSeenChangeAt === null) {
-      lastSeenChangeAt = s.lastChangeAt || '';
-    } else if (s.lastChangeAt && s.lastChangeAt !== lastSeenChangeAt) {
-      lastSeenChangeAt = s.lastChangeAt;
-      const r = s.lastResult || {};
-      showToast(`Google Sheet updated: ${r.created || 0} new, ${r.updated || 0} changed, ${r.removed || 0} removed`);
+    const currentVersion = s.dataVersion || '';
+    const currentChangeAt = s.lastChangeAt || '';
+
+    if (lastSeenVersion === null) {
+      lastSeenVersion = currentVersion;
+      lastSeenChangeAt = currentChangeAt;
+    } else if (
+      (currentVersion && currentVersion !== lastSeenVersion) ||
+      (currentChangeAt && currentChangeAt !== lastSeenChangeAt)
+    ) {
+      lastSeenVersion = currentVersion;
+      lastSeenChangeAt = currentChangeAt;
+      if (s.lastChangeSource === 'sheet' && s.lastResult) {
+        const r = s.lastResult;
+        showToast(`Google Sheet updated: ${r.created || 0} new, ${r.updated || 0} changed, ${r.removed || 0} removed`);
+      } else {
+        showToast('Records updated — synced with live database');
+      }
       await loadStats();
       await loadFiles();
     }
@@ -87,7 +92,7 @@ async function checkSyncStatus() {
 
 function startAutoRefresh() {
   checkSyncStatus();
-  setInterval(checkSyncStatus, 8000);
+  setInterval(checkSyncStatus, 6000);
 }
 
 function setupEventListeners() {
@@ -158,6 +163,7 @@ function setupEventListeners() {
       const data = await res.json();
       if (data.success) {
         showToast(`✅ ${data.message}`);
+        lastSeenVersion = null;
         lastSeenChangeAt = null;
         await loadStats();
         await loadFiles();
@@ -194,64 +200,6 @@ function setupEventListeners() {
       triggerLiveSync(btnSyncOnline);
     });
   }
-
-  // Server Settings Modal (for connecting Vercel frontend to Render backend)
-  const btnSettings = document.getElementById('btn-open-settings');
-  if (btnSettings) {
-    btnSettings.addEventListener('click', () => {
-      const input = document.getElementById('settings-api-url');
-      if (input) input.value = apiBaseUrl;
-      const statusMsg = document.getElementById('settings-status-msg');
-      if (statusMsg) statusMsg.style.display = 'none';
-      openModal('modal-settings');
-    });
-  }
-
-  const formSettings = document.getElementById('form-settings');
-  if (formSettings) {
-    formSettings.addEventListener('submit', async (e) => {
-      e.preventDefault();
-      const val = document.getElementById('settings-api-url').value.trim();
-      setApiBaseUrl(val);
-      closeModal('modal-settings');
-      showToast('Server URL saved! Connecting...');
-      await loadStats();
-      await loadFiles();
-    });
-  }
-
-  const btnTestConn = document.getElementById('btn-test-connection');
-  if (btnTestConn) {
-    btnTestConn.addEventListener('click', async () => {
-      const val = document.getElementById('settings-api-url').value.trim().replace(/\/+$/, '');
-      const testUrl = val ? `${val}/api/stats` : '/api/stats';
-      const statusMsg = document.getElementById('settings-status-msg');
-      statusMsg.style.display = 'block';
-      statusMsg.style.background = '#f1f5f9';
-      statusMsg.style.color = '#334155';
-      statusMsg.textContent = 'Testing connection to ' + testUrl + '...';
-      try {
-        const res = await fetch(testUrl);
-        const data = await res.json();
-        if (data && data.success) {
-          statusMsg.style.background = '#dcfce7';
-          statusMsg.style.color = '#15803d';
-          statusMsg.textContent = `Connected! Found ${data.stats.total.toLocaleString()} total files in database.`;
-        } else {
-          statusMsg.style.background = '#fee2e2';
-          statusMsg.style.color = '#b91c1c';
-          statusMsg.textContent = 'Server responded with error: ' + (data.error || 'Unknown error');
-        }
-      } catch (err) {
-        statusMsg.style.background = '#fee2e2';
-        statusMsg.style.color = '#b91c1c';
-        statusMsg.textContent = 'Connection failed: ' + err.message;
-      }
-    });
-  }
-
-  document.getElementById('btn-close-settings')?.addEventListener('click', () => closeModal('modal-settings'));
-  document.getElementById('btn-cancel-settings')?.addEventListener('click', () => closeModal('modal-settings'));
 
   // Modal: Add File
   document.getElementById('btn-open-add-file').addEventListener('click', () => {
@@ -322,7 +270,7 @@ function setActiveFilter(filter) {
 // ----------------------------------------------------
 async function loadStats() {
   try {
-    const res = await fetch(apiUrl('/api/stats'));
+    const res = await fetch(apiUrl('/api/stats'), { cache: 'no-store' });
     const data = await res.json();
     if (data.success) {
       document.getElementById('stat-total').textContent = Number(data.stats.total).toLocaleString();
@@ -406,7 +354,7 @@ async function loadFiles(resetLimit = false) {
       url += `&district=${encodeURIComponent(state.activeDistrict)}`;
     }
 
-    const res = await fetch(url);
+    const res = await fetch(url, { cache: 'no-store' });
     const data = await res.json();
     if (seq !== currentFetchSeq) return;
     if (data.success) {
@@ -618,8 +566,10 @@ async function handleGiveFileSubmit(e) {
     if (data.success) {
       showToast(`File given to ${given_to}`);
       closeModal('modal-give');
+      lastSeenVersion = null;
       await loadStats();
       await loadFiles();
+      checkSyncStatus();
     } else {
       showToast(data.error || 'Failed to update file', 'error');
     }
@@ -666,8 +616,10 @@ async function handleReturnFileSubmit(e) {
     if (data.success) {
       showToast(`File returned to ${cabinet}, ${shelf}`);
       closeModal('modal-return');
+      lastSeenVersion = null;
       await loadStats();
       await loadFiles();
+      checkSyncStatus();
     } else {
       showToast(data.error || 'Failed to return file', 'error');
     }
@@ -717,7 +669,9 @@ async function handleAddCommentSubmit(e) {
     if (data.success) {
       showToast('Location note saved');
       closeModal('modal-comment');
+      lastSeenVersion = null;
       await loadFiles();
+      checkSyncStatus();
     } else {
       showToast(data.error || 'Failed to save note', 'error');
     }
@@ -732,7 +686,7 @@ async function handleAddCommentSubmit(e) {
 // ----------------------------------------------------
 async function openHistoryModal(fileId) {
   try {
-    const res = await fetch(apiUrl(`/api/files/${fileId}`));
+    const res = await fetch(apiUrl(`/api/files/${fileId}`), { cache: 'no-store' });
     const data = await res.json();
     if (!data.success) {
       showToast('Could not load history', 'error');
@@ -799,8 +753,10 @@ async function handleAddFileSubmit(e) {
       showToast(`File ${reference_no} added!`);
       closeModal('modal-add-file');
       document.getElementById('form-add-file').reset();
+      lastSeenVersion = null;
       await loadStats();
       await loadFiles();
+      checkSyncStatus();
     } else {
       showToast(data.error || 'Failed to add file', 'error');
     }
@@ -844,8 +800,10 @@ async function handleImportUploadSubmit(e) {
       closeModal('modal-import');
       fileInput.value = '';
       document.getElementById('import-file-name').textContent = '';
+      lastSeenVersion = null;
       await loadStats();
       await loadFiles();
+      checkSyncStatus();
     } else {
       showToast(data.error || 'Import failed', 'error');
     }
@@ -878,8 +836,10 @@ async function handleImportGSheetSubmit(e) {
     if (data.success) {
       showToast(data.message);
       closeModal('modal-import');
+      lastSeenVersion = null;
       await loadStats();
       await loadFiles();
+      checkSyncStatus();
     } else {
       showToast(data.error || 'Google Sheet import failed', 'error');
       alert('⚠️ Google Sheet Access Blocked:\n\n' + data.error + '\n\nEasiest Solution: Open your Google Sheet, click File > Download > Microsoft Excel (.xlsx), then use the "Upload & Import Records" option in this modal!');
