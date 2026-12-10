@@ -15,9 +15,13 @@ const state = {
   files: [],
   cabinets: ['Cabinet A', 'Cabinet B', 'Cabinet C', 'Cabinet D', 'Cabinet E'],
   districts: [],
+  holders: [],
+  knownPeople: [],
   activeFilter: 'all', // 'all', 'in_office', 'given_out'
   activeCabinet: 'all',
   activeDistrict: 'all',
+  activeHolder: 'all',
+  overdueOnly: false,
   searchQuery: ''
 };
 
@@ -125,8 +129,13 @@ function setupEventListeners() {
     clearBtn.style.display = 'none';
     state.activeCabinet = 'all';
     state.activeDistrict = 'all';
+    state.activeHolder = 'all';
+    state.overdueOnly = false;
     document.getElementById('filter-cabinet').value = 'all';
     document.getElementById('filter-district').value = 'all';
+    const holderEl = document.getElementById('filter-holder');
+    if (holderEl) holderEl.value = 'all';
+    document.getElementById('btn-filter-overdue')?.classList.remove('active');
     setActiveFilter('all');
   });
 
@@ -134,6 +143,13 @@ function setupEventListeners() {
   document.querySelectorAll('.summary-card').forEach((card) => {
     card.addEventListener('click', () => {
       const filter = card.dataset.status;
+      if (filter !== 'given_out') {
+        state.activeHolder = 'all';
+        state.overdueOnly = false;
+        const holderEl = document.getElementById('filter-holder');
+        if (holderEl) holderEl.value = 'all';
+        document.getElementById('btn-filter-overdue')?.classList.remove('active');
+      }
       setActiveFilter(filter);
     });
   });
@@ -147,6 +163,37 @@ function setupEventListeners() {
   document.getElementById('filter-district').addEventListener('change', (e) => {
     state.activeDistrict = e.target.value;
     loadFiles();
+  });
+
+  document.getElementById('filter-holder')?.addEventListener('change', (e) => {
+    state.activeHolder = e.target.value;
+    if (state.activeHolder !== 'all' && state.activeFilter !== 'given_out') {
+      state.activeFilter = 'given_out';
+      document.querySelectorAll('.summary-card').forEach((card) => {
+        card.classList.toggle('active', card.dataset.status === 'given_out');
+      });
+    }
+    loadFiles();
+  });
+
+  document.getElementById('btn-filter-overdue')?.addEventListener('click', (e) => {
+    state.overdueOnly = !state.overdueOnly;
+    e.currentTarget.classList.toggle('active', state.overdueOnly);
+    if (state.overdueOnly && state.activeFilter !== 'given_out') {
+      state.activeFilter = 'given_out';
+      document.querySelectorAll('.summary-card').forEach((card) => {
+        card.classList.toggle('active', card.dataset.status === 'given_out');
+      });
+    }
+    loadFiles();
+  });
+
+  document.getElementById('btn-export-given-out')?.addEventListener('click', () => {
+    window.location.href = apiUrl('/api/export/csv?status=given_out');
+  });
+
+  document.getElementById('btn-banner-backup')?.addEventListener('click', () => {
+    window.location.href = apiUrl('/api/backup');
   });
 
   // Common function for instant 1-click live sync from Google Sheet
@@ -230,6 +277,29 @@ function setupEventListeners() {
   document.getElementById('btn-close-history').addEventListener('click', () => closeModal('modal-history'));
   document.getElementById('btn-cancel-history').addEventListener('click', () => closeModal('modal-history'));
 
+  // Modal: Transfer / Edit Custody
+  document.getElementById('btn-close-custody')?.addEventListener('click', () => closeModal('modal-custody'));
+  document.getElementById('btn-cancel-custody')?.addEventListener('click', () => closeModal('modal-custody'));
+  document.getElementById('form-custody')?.addEventListener('submit', handleCustodySubmit);
+
+  // Modal: Backup & Restore
+  document.getElementById('btn-open-backup')?.addEventListener('click', () => openModal('modal-backup'));
+  document.getElementById('btn-close-backup')?.addEventListener('click', () => closeModal('modal-backup'));
+  document.getElementById('btn-cancel-backup')?.addEventListener('click', () => closeModal('modal-backup'));
+  document.getElementById('btn-download-json-backup')?.addEventListener('click', () => {
+    window.location.href = apiUrl('/api/backup');
+  });
+  document.getElementById('btn-download-given-out-csv')?.addEventListener('click', () => {
+    window.location.href = apiUrl('/api/export/csv?status=given_out');
+  });
+  const restoreFileInput = document.getElementById('restore-file-input');
+  restoreFileInput?.addEventListener('change', () => {
+    const file = restoreFileInput.files[0];
+    const lbl = document.getElementById('restore-file-name');
+    if (lbl) lbl.textContent = file ? `Selected: ${file.name}` : '';
+  });
+  document.getElementById('form-restore-backup')?.addEventListener('submit', handleRestoreBackupSubmit);
+
   // Modal: Import
   document.getElementById('btn-open-import').addEventListener('click', () => {
     populateCabinetDropdown('import-cabinet-select');
@@ -273,30 +343,75 @@ async function loadStats() {
     const res = await fetch(apiUrl('/api/stats'), { cache: 'no-store' });
     const data = await res.json();
     if (data.success) {
-      document.getElementById('stat-total').textContent = Number(data.stats.total).toLocaleString();
-      document.getElementById('stat-in-office').textContent = Number(data.stats.inOffice).toLocaleString();
-      document.getElementById('stat-given-out').textContent = Number(data.stats.givenOut).toLocaleString();
+      const s = data.stats;
+      document.getElementById('stat-total').textContent = Number(s.total).toLocaleString();
+      document.getElementById('stat-in-office').textContent = Number(s.inOffice).toLocaleString();
+      document.getElementById('stat-given-out').textContent = Number(s.givenOut).toLocaleString();
 
-      if (data.stats.cabinets && data.stats.cabinets.length) {
-        state.cabinets = data.stats.cabinets;
+      // Ephemeral storage alert banner (hidden when Cloud PostgreSQL is active)
+      const alertBanner = document.getElementById('storage-alert-banner');
+      if (alertBanner) {
+        alertBanner.style.display = s.persistent === false ? 'flex' : 'none';
       }
-      if (data.stats.districts) {
-        state.districts = data.stats.districts;
+
+      // Overdue indicator & button
+      const overdueCount = Number(s.overdue || 0);
+      const givenHint = document.getElementById('stat-given-out-hint');
+      if (givenHint) {
+        givenHint.innerHTML = overdueCount > 0
+          ? `<span style="color:#dc2626; font-weight:700;">⚠️ ${overdueCount} overdue return${overdueCount === 1 ? '' : 's'}</span>`
+          : 'Currently out of the office';
       }
+      const overdueBtn = document.getElementById('btn-filter-overdue');
+      const overdueBtnCount = document.getElementById('overdue-btn-count');
+      if (overdueBtn && overdueBtnCount) {
+        overdueBtnCount.textContent = overdueCount;
+        overdueBtn.style.display = overdueCount > 0 ? 'inline-flex' : 'none';
+      }
+
+      if (s.cabinets && s.cabinets.length) {
+        state.cabinets = s.cabinets;
+      }
+      if (s.districts) {
+        state.districts = s.districts;
+      }
+      state.holders = s.holders || [];
+      state.knownPeople = s.knownPeople || [];
 
       populateFilterDropdowns();
+      populateKnownPeopleList();
+
+      // Show Holder filter & Export Given Out button whenever files are given out
+      const showGivenTools = Number(s.givenOut) > 0 || state.activeFilter === 'given_out';
+      const holderWrap = document.getElementById('filter-holder-wrap');
+      const exportGivenBtn = document.getElementById('btn-export-given-out');
+      if (holderWrap) holderWrap.style.display = showGivenTools && state.holders.length > 0 ? 'flex' : 'none';
+      if (exportGivenBtn) exportGivenBtn.style.display = showGivenTools ? 'inline-flex' : 'none';
     }
   } catch (err) {
     console.error('Failed to load stats:', err);
   }
 }
 
+function populateKnownPeopleList() {
+  const dl = document.getElementById('known-people-list');
+  if (!dl) return;
+  dl.innerHTML = '';
+  state.knownPeople.forEach((person) => {
+    const opt = document.createElement('option');
+    opt.value = person;
+    dl.appendChild(opt);
+  });
+}
+
 function populateFilterDropdowns() {
   const cabSelect = document.getElementById('filter-cabinet');
   const distSelect = document.getElementById('filter-district');
+  const holderSelect = document.getElementById('filter-holder');
 
   const currentCab = cabSelect.value;
   const currentDist = distSelect.value;
+  const currentHolder = holderSelect ? holderSelect.value : 'all';
 
   cabSelect.innerHTML = '<option value="all">All Cabinets</option>';
   distSelect.innerHTML = '<option value="all">All Districts</option>';
@@ -315,6 +430,22 @@ function populateFilterDropdowns() {
     opt.textContent = dist;
     distSelect.appendChild(opt);
   });
+
+  if (holderSelect) {
+    holderSelect.innerHTML = '<option value="all">All Officers</option>';
+    state.holders.forEach((h) => {
+      const opt = document.createElement('option');
+      opt.value = h.name;
+      opt.textContent = `${h.name} (${h.count})`;
+      holderSelect.appendChild(opt);
+    });
+    if (currentHolder && [...holderSelect.options].some(o => o.value === currentHolder)) {
+      holderSelect.value = currentHolder;
+    } else {
+      holderSelect.value = 'all';
+      state.activeHolder = 'all';
+    }
+  }
 
   if (currentCab) cabSelect.value = currentCab;
   if (currentDist) distSelect.value = currentDist;
@@ -336,7 +467,7 @@ let currentFetchSeq = 0;
 let lastQuerySignature = '';
 async function loadFiles(resetLimit = false) {
   const seq = ++currentFetchSeq;
-  const querySignature = `${state.searchQuery}|${state.activeFilter}|${state.activeCabinet}|${state.activeDistrict}`;
+  const querySignature = `${state.searchQuery}|${state.activeFilter}|${state.activeCabinet}|${state.activeDistrict}|${state.activeHolder}|${state.overdueOnly}`;
   if (querySignature !== lastQuerySignature || resetLimit) {
     displayLimit = 150;
     lastQuerySignature = querySignature;
@@ -352,6 +483,12 @@ async function loadFiles(resetLimit = false) {
     }
     if (state.activeDistrict !== 'all') {
       url += `&district=${encodeURIComponent(state.activeDistrict)}`;
+    }
+    if (state.activeHolder && state.activeHolder !== 'all') {
+      url += `&holder=${encodeURIComponent(state.activeHolder)}`;
+    }
+    if (state.overdueOnly) {
+      url += '&overdue=true';
     }
 
     const res = await fetch(url, { cache: 'no-store' });
@@ -431,11 +568,33 @@ function renderFilesTable() {
         </button>
       `;
     } else {
+      const todayIso = new Date().toISOString().slice(0, 10);
+      const isOverdue = Boolean(file.expected_return_date && file.expected_return_date < todayIso);
+      if (isOverdue) tr.classList.add('is-overdue');
+
+      let daysOutText = '';
+      const rawDate = file.given_at_iso || file.date_given || file.updated_at;
+      if (rawDate) {
+        const parsed = new Date(rawDate);
+        if (!Number.isNaN(parsed.getTime())) {
+          const days = Math.max(0, Math.floor((Date.now() - parsed.getTime()) / 86400000));
+          daysOutText = days === 0 ? 'Today' : (days === 1 ? '1 day out' : `${days} days out`);
+        }
+      }
+
       locationBlock = `
         <div class="loc-status-block">
-          <span class="status-badge given-out">🟠 Given Out</span>
-          <span class="loc-detail">👤 <strong>${escapeHtml(file.given_to || 'Officer')}</strong></span>
+          <div class="status-row-badges">
+            <span class="status-badge given-out">🟠 Given Out</span>
+            ${daysOutText ? `<span class="days-out-pill">⏱️ ${escapeHtml(daysOutText)}</span>` : ''}
+            ${isOverdue ? `<span class="overdue-pill">⚠️ OVERDUE</span>` : ''}
+          </div>
+          <span class="loc-detail">
+            👤 <strong>${escapeHtml(file.given_to || 'Officer')}</strong>
+            ${file.department ? `<span class="dept-tag">${escapeHtml(file.department)}</span>` : ''}
+          </span>
           ${file.date_given ? `<small style="color:#64748b; font-size:0.75rem;">Given: ${escapeHtml(file.date_given)}</small>` : ''}
+          ${file.expected_return_date ? `<small style="color:${isOverdue ? '#dc2626' : '#64748b'}; font-weight:${isOverdue ? '700' : '500'}; font-size:0.75rem;">Due back: ${escapeHtml(file.expected_return_date)}</small>` : ''}
           ${file.location_comment ? `
             <div class="loc-comment-box" title="${escapeHtml(file.location_comment)}">
               <span class="loc-comment-text">💬 ${escapeHtml(file.location_comment)}</span>
@@ -449,7 +608,10 @@ function renderFilesTable() {
 
       actionButtons = `
         <button class="btn btn-success btn-return" data-id="${file.id}" title="Return file into cabinet">
-          📥 Return to Cabinet
+          📥 Return
+        </button>
+        <button class="btn btn-secondary btn-transfer" data-id="${file.id}" title="Transfer to another officer or edit custody details">
+          🔄 Transfer
         </button>
         <button class="btn btn-secondary btn-history" data-id="${file.id}" title="View custody history">
           🕒 History
@@ -518,6 +680,10 @@ function renderFilesTable() {
     btn.addEventListener('click', () => openReturnModal(btn.dataset.id));
   });
 
+  tbody.querySelectorAll('.btn-transfer').forEach(btn => {
+    btn.addEventListener('click', () => openCustodyModal(btn.dataset.id));
+  });
+
   tbody.querySelectorAll('.btn-add-note').forEach(btn => {
     btn.addEventListener('click', () => openCommentModal(btn.dataset.id));
   });
@@ -540,7 +706,11 @@ function openGiveModal(fileId) {
   document.getElementById('give-display-farm').textContent = `${file.farm_name || 'No Farm'} • District: ${file.district || 'N/A'}`;
 
   document.getElementById('give-person').value = '';
+  const deptEl = document.getElementById('give-department');
+  if (deptEl) deptEl.value = '';
   document.getElementById('give-date').value = new Date().toLocaleString();
+  const dueEl = document.getElementById('give-expected-return');
+  if (dueEl) dueEl.value = '';
   document.getElementById('give-comment').value = '';
 
   openModal('modal-give');
@@ -551,7 +721,9 @@ async function handleGiveFileSubmit(e) {
   e.preventDefault();
   const fileId = document.getElementById('give-file-id').value;
   const given_to = document.getElementById('give-person').value.trim();
+  const department = document.getElementById('give-department')?.value.trim() || '';
   const date_given = document.getElementById('give-date').value.trim();
+  const expected_return_date = document.getElementById('give-expected-return')?.value.trim() || '';
   const comment = document.getElementById('give-comment').value.trim();
 
   if (!given_to) return;
@@ -560,7 +732,7 @@ async function handleGiveFileSubmit(e) {
     const res = await fetch(apiUrl(`/api/files/${fileId}/give`), {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ given_to, date_given, comment })
+      body: JSON.stringify({ given_to, department, date_given, expected_return_date, comment })
     });
     const data = await res.json();
     if (data.success) {
@@ -576,6 +748,105 @@ async function handleGiveFileSubmit(e) {
   } catch (err) {
     console.error('Give file error:', err);
     showToast('Failed to process request', 'error');
+  }
+}
+
+// ----------------------------------------------------
+// TRANSFER / EDIT CUSTODY WORKFLOW
+// ----------------------------------------------------
+function openCustodyModal(fileId) {
+  const file = state.files.find(f => f.id == fileId);
+  if (!file) return;
+
+  document.getElementById('custody-file-id').value = file.id;
+  document.getElementById('custody-display-ref').textContent = file.reference_no;
+  document.getElementById('custody-display-name').textContent = file.name;
+  document.getElementById('custody-display-current').textContent =
+    `Currently with: ${file.given_to || 'Officer'}${file.department ? ` (${file.department})` : ''}`;
+
+  document.getElementById('custody-person').value = file.given_to || '';
+  document.getElementById('custody-department').value = file.department || '';
+  document.getElementById('custody-date').value = file.date_given || new Date().toLocaleString();
+  document.getElementById('custody-expected-return').value = file.expected_return_date || '';
+  document.getElementById('custody-comment').value = file.location_comment || '';
+
+  openModal('modal-custody');
+  setTimeout(() => document.getElementById('custody-person').focus(), 50);
+}
+
+async function handleCustodySubmit(e) {
+  e.preventDefault();
+  const fileId = document.getElementById('custody-file-id').value;
+  const given_to = document.getElementById('custody-person').value.trim();
+  const department = document.getElementById('custody-department').value.trim();
+  const date_given = document.getElementById('custody-date').value.trim();
+  const expected_return_date = document.getElementById('custody-expected-return').value.trim();
+  const comment = document.getElementById('custody-comment').value.trim();
+
+  if (!given_to) return;
+
+  try {
+    const res = await fetch(apiUrl(`/api/files/${fileId}/custody`), {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ given_to, department, date_given, expected_return_date, comment })
+    });
+    const data = await res.json();
+    if (data.success) {
+      showToast(data.message || `Custody updated for ${given_to}`);
+      closeModal('modal-custody');
+      lastSeenVersion = null;
+      await loadStats();
+      await loadFiles();
+      checkSyncStatus();
+    } else {
+      showToast(data.error || 'Failed to update custody', 'error');
+    }
+  } catch (err) {
+    console.error('Custody update error:', err);
+    showToast('Failed to update custody', 'error');
+  }
+}
+
+async function handleRestoreBackupSubmit(e) {
+  e.preventDefault();
+  const fileInput = document.getElementById('restore-file-input');
+  if (!fileInput || !fileInput.files.length) {
+    showToast('Please select a .json backup file first', 'error');
+    return;
+  }
+
+  const btn = document.getElementById('btn-start-restore');
+  btn.disabled = true;
+  btn.textContent = 'Restoring backup...';
+
+  try {
+    const formData = new FormData();
+    formData.append('backup', fileInput.files[0]);
+    const res = await fetch(apiUrl('/api/backup/restore'), {
+      method: 'POST',
+      body: formData
+    });
+    const data = await res.json();
+    if (data.success) {
+      showToast(`✅ ${data.message}`);
+      closeModal('modal-backup');
+      fileInput.value = '';
+      const lbl = document.getElementById('restore-file-name');
+      if (lbl) lbl.textContent = '';
+      lastSeenVersion = null;
+      await loadStats();
+      await loadFiles();
+      checkSyncStatus();
+    } else {
+      showToast(data.error || 'Restore failed', 'error');
+    }
+  } catch (err) {
+    console.error('Backup restore error:', err);
+    showToast('Error restoring backup file', 'error');
+  } finally {
+    btn.disabled = false;
+    btn.textContent = 'Restore Custody Backup';
   }
 }
 
@@ -703,13 +974,24 @@ async function openHistoryModal(fileId) {
       const actionLabels = {
         created: '✨ File Registered',
         given_out: '📤 Given Out',
+        transferred: '🔄 Transferred Custody',
+        custody_updated: '✏️ Custody Updated',
         returned: '📥 Returned to Cabinet',
         comment: '💬 Location Note'
       };
 
+      const actionIcons = {
+        given_out: '📤',
+        transferred: '🔄',
+        custody_updated: '✏️',
+        returned: '📥',
+        created: '✨',
+        comment: '💬'
+      };
+
       container.innerHTML = history.map(h => `
         <div class="history-item">
-          <div class="history-icon">${h.action_type === 'given_out' ? '📤' : (h.action_type === 'returned' ? '📥' : '💬')}</div>
+          <div class="history-icon">${actionIcons[h.action_type] || '💬'}</div>
           <div class="history-body">
             <div class="history-head">
               <span class="history-action">${actionLabels[h.action_type] || h.action_type}</span>

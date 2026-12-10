@@ -8,7 +8,7 @@ const upload = multer({ storage: multer.memoryStorage() });
 const app = express();
 const PORT = process.env.PORT || 3000;
 
-app.use(express.json());
+app.use(express.json({ limit: '25mb' }));
 
 // Enable CORS and disable caching on all API routes so every computer always sees live shared state
 app.use((req, res, next) => {
@@ -91,6 +91,31 @@ app.get('/api/backup', async (req, res) => {
   }
 });
 
+app.post('/api/backup/restore', upload.single('backup'), async (req, res) => {
+  try {
+    let payload = null;
+    if (req.file) {
+      payload = JSON.parse(req.file.buffer.toString('utf8'));
+    } else if (req.body && Array.isArray(req.body.files)) {
+      payload = req.body;
+    } else {
+      return res.status(400).json({ success: false, error: 'Please select a valid .json backup file.' });
+    }
+
+    const result = await db.restoreBackup(payload);
+    markCustodyChanged();
+
+    res.json({
+      success: true,
+      message: `Backup restored: ${result.restoredGivenOut} given-out file(s), ${result.restoredUpdated} updated, ${result.restoredInserted} added, ${result.restoredHistory} history record(s).`,
+      result
+    });
+  } catch (err) {
+    console.error('Restore error:', err);
+    res.status(err.status || 400).json({ success: false, error: err.message });
+  }
+});
+
 // ----------------------------------------------------
 // 1. DASHBOARD STATS
 // ----------------------------------------------------
@@ -109,8 +134,8 @@ app.get('/api/stats', async (req, res) => {
 // ----------------------------------------------------
 app.get('/api/files', async (req, res) => {
   try {
-    const { q, status, cabinet, district } = req.query;
-    const files = await db.listFiles({ q, status, cabinet, district });
+    const { q, status, cabinet, district, holder, overdue } = req.query;
+    const files = await db.listFiles({ q, status, cabinet, district, holder, overdue });
     res.json({ success: true, files });
   } catch (err) {
     console.error('Error fetching files:', err);
@@ -176,12 +201,18 @@ app.post('/api/files', async (req, res) => {
 // ----------------------------------------------------
 app.post('/api/files/:id/give', async (req, res) => {
   try {
-    const { given_to, date_given, comment } = req.body;
+    const { given_to, department, date_given, expected_return_date, comment } = req.body;
     if (!given_to || !given_to.trim()) {
       return res.status(400).json({ success: false, error: 'Recipient name (who took the file) is required.' });
     }
 
-    const updated = await db.giveFile(req.params.id, { given_to, date_given, comment });
+    const updated = await db.giveFile(req.params.id, {
+      given_to,
+      department,
+      date_given,
+      expected_return_date,
+      comment
+    });
     markCustodyChanged();
 
     res.json({
@@ -191,6 +222,36 @@ app.post('/api/files/:id/give', async (req, res) => {
     });
   } catch (err) {
     console.error('Error giving file:', err);
+    res.status(err.status || 500).json({ success: false, error: err.message });
+  }
+});
+
+// ----------------------------------------------------
+// 5B. EDIT CUSTODY / TRANSFER GIVEN-OUT FILE
+// ----------------------------------------------------
+app.post('/api/files/:id/custody', async (req, res) => {
+  try {
+    const { given_to, department, date_given, expected_return_date, comment } = req.body;
+    if (!given_to || !given_to.trim()) {
+      return res.status(400).json({ success: false, error: 'Recipient name (who has the file) is required.' });
+    }
+
+    const updated = await db.updateCustody(req.params.id, {
+      given_to,
+      department,
+      date_given,
+      expected_return_date,
+      comment
+    });
+    markCustodyChanged();
+
+    res.json({
+      success: true,
+      message: `Custody updated: now with ${given_to.trim()}`,
+      file: updated
+    });
+  } catch (err) {
+    console.error('Error updating custody:', err);
     res.status(err.status || 500).json({ success: false, error: err.message });
   }
 });
@@ -606,6 +667,7 @@ app.post('/api/import/googlesheet', async (req, res) => {
     res.json({
       success: true,
       message: `Synced ${result.rows} records from the sheet: ${result.created} new, ${result.updated} updated, ${result.removed} removed` +
+        (result.keptGivenOut ? ` (${result.keptGivenOut} given-out file(s) protected from deletion)` : '') +
         (result.warning ? ` ⚠️ ${result.warning}` : '') + '.',
       sheets: result.sheets,
       count: result.total,
@@ -663,11 +725,12 @@ function startAutoSync() {
 }
 
 // ----------------------------------------------------
-// 9. EXPORT CSV
+// 9. EXPORT CSV (supports ?status=given_out for Given Out report)
 // ----------------------------------------------------
 app.get('/api/export/csv', async (req, res) => {
   try {
-    const files = await db.getAllFilesForExport();
+    const statusFilter = req.query.status || 'all';
+    const files = await db.getAllFilesForExport(statusFilter);
 
     const headers = [
       'Reference Number',
@@ -677,13 +740,25 @@ app.get('/api/export/csv', async (req, res) => {
       'Status',
       'Current Location / Custody',
       'Given To',
+      'Department / Contact',
       'Date Given',
+      'Expected Return Date',
+      'Days Out',
       'Location Comment'
     ];
 
     const escapeCsv = (str) => {
       if (str === null || str === undefined) return '""';
       return `"${String(str).replace(/"/g, '""')}"`;
+    };
+
+    const calcDaysOut = (f) => {
+      if (f.status !== 'given_out') return '';
+      const raw = f.given_at_iso || f.date_given || f.updated_at;
+      if (!raw) return '';
+      const d = new Date(raw);
+      if (Number.isNaN(d.getTime())) return '';
+      return String(Math.max(0, Math.floor((Date.now() - d.getTime()) / 86400000)));
     };
 
     const rows = files.map(f => [
@@ -694,13 +769,17 @@ app.get('/api/export/csv', async (req, res) => {
       escapeCsv(f.status === 'in_office' ? 'In Office' : 'Given Out'),
       escapeCsv(f.status === 'in_office' ? `${f.cabinet}, ${f.shelf}` : `With ${f.given_to}`),
       escapeCsv(f.given_to || ''),
+      escapeCsv(f.department || ''),
       escapeCsv(f.date_given || ''),
+      escapeCsv(f.expected_return_date || ''),
+      escapeCsv(calcDaysOut(f)),
       escapeCsv(f.location_comment || '')
     ].join(','));
 
     const csvContent = '\uFEFF' + [headers.join(','), ...rows].join('\r\n');
+    const prefix = statusFilter === 'given_out' ? 'given_out_files' : 'registry_files';
     res.setHeader('Content-Type', 'text/csv; charset=utf-8');
-    res.setHeader('Content-Disposition', `attachment; filename=registry_files_${new Date().toISOString().slice(0, 10)}.csv`);
+    res.setHeader('Content-Disposition', `attachment; filename=${prefix}_${new Date().toISOString().slice(0, 10)}.csv`);
     res.send(csvContent);
   } catch (err) {
     console.error('CSV export error:', err);

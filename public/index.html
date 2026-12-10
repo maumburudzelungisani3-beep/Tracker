@@ -28,6 +28,9 @@
         <button class="btn btn-secondary" id="btn-sync-online" title="Sync files directly from the online spreadsheet">
           🔄 Sync Online Sheet
         </button>
+        <button class="btn btn-secondary" id="btn-open-backup" title="Backup or restore Given Out custody records and history">
+          💾 Backup / Restore
+        </button>
         <button class="btn btn-secondary" id="btn-open-import" title="Import from Excel or CSV spreadsheet">
           📥 Import Excel / CSV
         </button>
@@ -43,6 +46,12 @@
 
   <!-- Main Container -->
   <main class="page-container">
+
+    <!-- Ephemeral Storage Warning (only shown if DB is not persistent) -->
+    <div id="storage-alert-banner" class="storage-alert-banner" style="display: none;">
+      <span>⚠️ <strong>Warning:</strong> Cloud database is not attached; custody changes could reset on restart. Download a backup and connect PostgreSQL.</span>
+      <button class="btn btn-sm btn-secondary" id="btn-banner-backup">💾 Download Backup</button>
+    </div>
 
     <!-- Big Instant Search Bar -->
     <section class="search-section">
@@ -76,7 +85,7 @@
       <div class="summary-card given-out" id="card-filter-given-out" data-status="given_out">
         <div class="summary-count text-orange" id="stat-given-out">0</div>
         <div class="summary-label">Given Out (With Someone)</div>
-        <div class="summary-hint">Currently out of the office</div>
+        <div class="summary-hint" id="stat-given-out-hint">Currently out of the office</div>
       </div>
     </section>
 
@@ -84,9 +93,19 @@
     <div class="filter-bar">
       <div class="filter-left">
         <span class="results-badge" id="results-count-text">Showing files</span>
+        <button class="btn btn-sm btn-outline overdue-toggle-btn" id="btn-filter-overdue" style="display: none; margin-left: 0.5rem;" title="Show only overdue given-out files">
+          ⚠️ Overdue (<span id="overdue-btn-count">0</span>)
+        </button>
       </div>
 
       <div class="filter-right">
+        <div class="filter-item" id="filter-holder-wrap" style="display: none;">
+          <label for="filter-holder">With Officer:</label>
+          <select id="filter-holder" class="select-box">
+            <option value="all">All Officers</option>
+          </select>
+        </div>
+
         <div class="filter-item">
           <label for="filter-cabinet">Cabinet:</label>
           <select id="filter-cabinet" class="select-box">
@@ -100,6 +119,10 @@
             <option value="all">All Districts</option>
           </select>
         </div>
+
+        <button class="btn btn-sm btn-outline" id="btn-export-given-out" style="display: none;" title="Download Excel/CSV list of all currently given-out files">
+          📋 Export Given Out
+        </button>
 
         <button class="btn btn-sm btn-outline" id="btn-refresh" title="Reload records">
           🔄 Refresh
@@ -156,16 +179,28 @@
 
           <div class="form-field">
             <label for="give-person">Who is taking the file? (Name / Officer) *</label>
-            <input type="text" id="give-person" class="input-text" placeholder="e.g. David Banda, Officer Sarah, Mr. Nyathi..." required autofocus>
+            <input type="text" id="give-person" class="input-text" list="known-people-list" placeholder="e.g. David Banda, Officer Sarah, Mr. Nyathi..." required autofocus>
+            <datalist id="known-people-list"></datalist>
           </div>
 
           <div class="form-field">
-            <label for="give-date">Date & Time Given</label>
-            <input type="text" id="give-date" class="input-text">
+            <label for="give-department">Department / Office / Contact (Optional)</label>
+            <input type="text" id="give-department" class="input-text" placeholder="e.g. Valuations Room 102, Legal Unit, Ext 204...">
+          </div>
+
+          <div class="form-row-2">
+            <div class="form-field">
+              <label for="give-date">Date & Time Given</label>
+              <input type="text" id="give-date" class="input-text">
+            </div>
+            <div class="form-field">
+              <label for="give-expected-return">Expected Return Date (Optional)</label>
+              <input type="date" id="give-expected-return" class="input-text">
+            </div>
           </div>
 
           <div class="form-field">
-            <label for="give-comment">Location Comment / Remarks Regarding Location</label>
+            <label for="give-comment">Location Comment / Purpose</label>
             <textarea id="give-comment" class="input-text" rows="2" placeholder="e.g. Taken to Valuations Room 102 for assessment signature..."></textarea>
           </div>
         </div>
@@ -173,6 +208,59 @@
         <div class="modal-foot">
           <button type="button" class="btn btn-secondary" id="btn-cancel-give">Cancel</button>
           <button type="submit" class="btn btn-primary">Confirm & Give File</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- ==================================================== -->
+  <!-- MODAL 1B: TRANSFER / EDIT GIVEN-OUT CUSTODY          -->
+  <!-- ==================================================== -->
+  <div class="modal-overlay" id="modal-custody" style="display: none;">
+    <div class="modal-box">
+      <div class="modal-head">
+        <h2>🔄 Transfer / Edit File Custody</h2>
+        <button class="modal-x" id="btn-close-custody">&times;</button>
+      </div>
+      <form id="form-custody">
+        <input type="hidden" id="custody-file-id">
+        <div class="modal-content">
+          <div class="file-summary-box">
+            <div class="f-ref" id="custody-display-ref">REF-000</div>
+            <div class="f-name" id="custody-display-name">Name</div>
+            <div class="f-sub" id="custody-display-current" style="color:#d97706; font-weight:600; margin-top:4px;">Currently with: Officer Name</div>
+          </div>
+
+          <div class="form-field">
+            <label for="custody-person">Current / New Holder (Officer Name) *</label>
+            <input type="text" id="custody-person" class="input-text" list="known-people-list" placeholder="Enter officer name..." required>
+          </div>
+
+          <div class="form-field">
+            <label for="custody-department">Department / Office / Contact</label>
+            <input type="text" id="custody-department" class="input-text" placeholder="e.g. Legal Unit, Room 105...">
+          </div>
+
+          <div class="form-row-2">
+            <div class="form-field">
+              <label for="custody-date">Date Given</label>
+              <input type="text" id="custody-date" class="input-text">
+            </div>
+            <div class="form-field">
+              <label for="custody-expected-return">Expected Return Date</label>
+              <input type="date" id="custody-expected-return" class="input-text">
+            </div>
+          </div>
+
+          <div class="form-field">
+            <label for="custody-comment">Transfer / Location Note</label>
+            <textarea id="custody-comment" class="input-text" rows="2" placeholder="e.g. Handed over to Legal unit for signing..."></textarea>
+          </div>
+        </div>
+
+        <div class="modal-foot">
+          <button type="button" class="btn btn-secondary" id="btn-cancel-custody">Cancel</button>
+          <button type="submit" class="btn btn-primary">Save Custody Update</button>
         </div>
       </form>
     </div>
@@ -393,6 +481,52 @@
       </div>
       <div class="modal-foot">
         <button type="button" class="btn btn-secondary" id="btn-cancel-import">Close</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- ==================================================== -->
+  <!-- MODAL 7: BACKUP & RESTORE CUSTODY DATA               -->
+  <!-- ==================================================== -->
+  <div class="modal-overlay" id="modal-backup" style="display: none;">
+    <div class="modal-box">
+      <div class="modal-head">
+        <h2>💾 Backup & Restore Custody Data</h2>
+        <button class="modal-x" id="btn-close-backup">&times;</button>
+      </div>
+      <div class="modal-content">
+        <p class="modal-desc">
+          Your Given Out files, custody holders, comments, and full movement history are saved in your cloud PostgreSQL database and protected from Google Sheet sync deletions. You can also save an offline copy or restore anytime below.
+        </p>
+
+        <div style="display:grid; gap:0.65rem; margin-bottom:1.25rem;">
+          <button type="button" class="btn btn-primary" id="btn-download-json-backup" style="width:100%;">
+            💾 Download Full Custody Backup (.json)
+          </button>
+          <button type="button" class="btn btn-secondary" id="btn-download-given-out-csv" style="width:100%;">
+            📋 Download Given Out Files Report (.csv)
+          </button>
+        </div>
+
+        <div style="margin: 1rem 0; border-top:1px solid #e2e8f0; text-align:center; position:relative;">
+          <span style="background:#fff; padding:0 10px; font-size:0.75rem; color:#94a3b8; text-transform:uppercase; position:relative; top:-9px;">RESTORE FROM BACKUP</span>
+        </div>
+
+        <form id="form-restore-backup">
+          <div class="upload-dropzone" onclick="document.getElementById('restore-file-input').click()">
+            <div style="font-size:1.75rem; margin-bottom:0.35rem;">🛡️</div>
+            <strong>Click to select a .json backup file</strong>
+            <p style="font-size:0.8rem; color:#64748b; margin-top:4px;">Restores all Given Out files, holders, notes, and history</p>
+            <input type="file" id="restore-file-input" accept=".json" style="display:none;" required>
+            <div id="restore-file-name" style="margin-top:8px; font-weight:700; color:#2563eb; font-size:0.85rem;"></div>
+          </div>
+          <button type="submit" class="btn btn-success" id="btn-start-restore" style="width:100%; margin-top:0.85rem;">
+            Restore Custody Backup
+          </button>
+        </form>
+      </div>
+      <div class="modal-foot">
+        <button type="button" class="btn btn-secondary" id="btn-cancel-backup">Close</button>
       </div>
     </div>
   </div>
